@@ -1632,6 +1632,10 @@ pub mod simplicial {
 	/// computes the numeric values of the $LU$ factors of the matrix $A$ as
 	/// well as the row pivoting permutation, and stores them in `lu` and
 	/// `row_perm`/`row_perm_inv`
+	///
+	/// `cancel` is consulted before each column, and the factorization
+	/// aborts with [`LuError::Cancelled`] when it returns `true` (no other
+	/// behavior change)
 	pub fn factorize_simplicial_numeric_lu<I: Index, T: ComplexField>(
 		row_perm: &mut [I],
 		row_perm_inv: &mut [I],
@@ -1639,6 +1643,7 @@ pub mod simplicial {
 		A: SparseColMatRef<'_, I, T>,
 		col_perm: PermRef<'_, I>,
 		stack: &mut MemStack,
+		cancel: &dyn Fn() -> bool,
 	) -> Result<(), LuError> {
 		let I = I::truncate;
 		assert!(all(
@@ -1670,6 +1675,9 @@ pub mod simplicial {
 		lu.l_col_ptr[0] = I(0);
 		lu.u_col_ptr[0] = I(0);
 		for j in 0..n {
+			if cancel() {
+				return Err(LuError::Cancelled);
+			}
 			let l = SparseColMatRef::<'_, I, T>::new(
 				unsafe {
 					SymbolicSparseColMatRef::new_unchecked(
@@ -2101,6 +2109,47 @@ impl<I: Index> SymbolicLu<I> {
 		stack: &mut MemStack,
 		params: Spec<PartialPivLuParams, T>,
 	) -> Result<LuRef<'out, I, T>, LuError> {
+		self.factorize_numeric_lu_inner(
+			numeric,
+			A,
+			par,
+			stack,
+			params,
+			&|| false,
+		)
+	}
+	/// same as [`Self::factorize_numeric_lu`], except that `cancel` is
+	/// consulted between columns of the simplicial numeric factorization and
+	/// the factorization aborts with [`LuError::Cancelled`] when it returns
+	/// `true`. the supernodal path never consults `cancel`.
+	#[track_caller]
+	pub fn factorize_numeric_lu_cancel<'out, T: ComplexField>(
+		&'out self,
+		numeric: &'out mut NumericLu<I, T>,
+		A: SparseColMatRef<'_, I, T>,
+		par: Par,
+		stack: &mut MemStack,
+		params: Spec<PartialPivLuParams, T>,
+		cancel: &dyn Fn() -> bool,
+	) -> Result<LuRef<'out, I, T>, LuError> {
+		self.factorize_numeric_lu_inner(
+			numeric,
+			A,
+			par,
+			stack,
+			params,
+			cancel,
+		)
+	}
+	fn factorize_numeric_lu_inner<'out, T: ComplexField>(
+		&'out self,
+		numeric: &'out mut NumericLu<I, T>,
+		A: SparseColMatRef<'_, I, T>,
+		par: Par,
+		stack: &mut MemStack,
+		params: Spec<PartialPivLuParams, T>,
+		cancel: &dyn Fn() -> bool,
+	) -> Result<LuRef<'out, I, T>, LuError> {
 		if matches!(self.raw, SymbolicLuRaw::Simplicial { .. })
 			&& !matches!(numeric.raw, NumericLuRaw::Simplicial(_))
 		{
@@ -2139,6 +2188,7 @@ impl<I: Index> SymbolicLu<I> {
 					A,
 					self.col_perm(),
 					stack,
+					cancel,
 				)?;
 			},
 			(
@@ -2342,10 +2392,243 @@ mod tests {
 	use super::*;
 	use crate::assert;
 	use crate::stats::prelude::*;
+	use core::cell::Cell;
 	use dyn_stack::MemBuffer;
 	use linalg_sp::cholesky::tests::load_mtx;
 	use matrix_market_rs::MtxData;
 	use std::path::PathBuf;
+
+	/// builds an $n 	imes n$ banded, diagonally dominant test matrix with
+	/// non-proportional off-diagonal entries
+	fn banded_matrix(
+		n: usize,
+		bw: usize,
+	) -> (
+		alloc::vec::Vec<usize>,
+		alloc::vec::Vec<usize>,
+		alloc::vec::Vec<f64>,
+	) {
+		let mut col_ptr = alloc::vec::Vec::with_capacity(n + 1);
+		let mut row_idx = alloc::vec::Vec::new();
+		let mut val = alloc::vec::Vec::new();
+		col_ptr.push(0usize);
+		for j in 0..n {
+			for i in j.saturating_sub(bw)..=core::cmp::min(j + bw, n - 1) {
+				row_idx.push(i);
+				val.push(if i == j {
+					10.0
+				} else {
+					0.25 + ((i * n + j) as f64) * 1e-3
+				});
+			}
+			col_ptr.push(row_idx.len());
+		}
+		(col_ptr, row_idx, val)
+	}
+
+	fn bits_eq(lhs: &[f64], rhs: &[f64]) -> bool {
+		lhs.len() == rhs.len()
+			&& lhs
+				.iter()
+				.zip(rhs.iter())
+				.all(|(a, b)| a.to_bits() == b.to_bits())
+	}
+
+	/// the per-column `cancel` hook of the simplicial numeric factorization
+	/// is consulted exactly once per column, a never-firing closure yields
+	/// bitwise-identical factors and solves compared to the plain path, and
+	/// a firing closure aborts with `LuError::Cancelled` before the last
+	/// column
+	#[test]
+	fn test_simplicial_numeric_lu_cancel_hook() {
+		let n = 300usize;
+		let (col_ptr, row_idx, val) = banded_matrix(n, 4);
+		let A = SparseColMatRef::<'_, usize, f64>::new(
+			SymbolicSparseColMatRef::new_checked(
+				n, n, &col_ptr, None, &row_idx,
+			),
+			&val,
+		);
+		let (mut col_perm, mut col_perm_inv) =
+			(vec![0usize; n], vec![0usize; n]);
+		for i in 0..n {
+			col_perm[i] = i;
+			col_perm_inv[i] = i;
+		}
+		let col_perm = PermRef::<'_, usize>::new_checked(
+			&col_perm,
+			&col_perm_inv,
+			n,
+		);
+		let scratch =
+			simplicial::factorize_simplicial_numeric_lu_scratch::<usize, f64>(
+				n, n,
+			);
+
+		let mut row_perm_1 = vec![0usize; n];
+		let mut row_perm_inv_1 = vec![0usize; n];
+		let mut lu_plain = simplicial::SimplicialLu::<usize, f64>::new();
+		simplicial::factorize_simplicial_numeric_lu(
+			&mut row_perm_1,
+			&mut row_perm_inv_1,
+			&mut lu_plain,
+			A,
+			col_perm,
+			MemStack::new(&mut MemBuffer::new(scratch)),
+			&|| false,
+		)
+		.unwrap();
+
+		let calls = Cell::new(0usize);
+		let mut row_perm_2 = vec![0usize; n];
+		let mut row_perm_inv_2 = vec![0usize; n];
+		let mut lu_hooked = simplicial::SimplicialLu::<usize, f64>::new();
+		simplicial::factorize_simplicial_numeric_lu(
+			&mut row_perm_2,
+			&mut row_perm_inv_2,
+			&mut lu_hooked,
+			A,
+			col_perm,
+			MemStack::new(&mut MemBuffer::new(scratch)),
+			&|| {
+				calls.set(calls.get() + 1);
+				false
+			},
+		)
+		.unwrap();
+		assert_eq!(calls.get(), n, "cancel must be consulted once per column");
+		assert_eq!(row_perm_1, row_perm_2);
+		assert_eq!(row_perm_inv_1, row_perm_inv_2);
+		assert!(bits_eq(
+			lu_plain.l_factor_unsorted().val(),
+			lu_hooked.l_factor_unsorted().val(),
+		));
+		assert!(bits_eq(
+			lu_plain.u_factor_unsorted().val(),
+			lu_hooked.u_factor_unsorted().val(),
+		));
+
+		let fired = Cell::new(0usize);
+		let mut lu_cancelled = simplicial::SimplicialLu::<usize, f64>::new();
+		let res = simplicial::factorize_simplicial_numeric_lu(
+			&mut row_perm_2,
+			&mut row_perm_inv_2,
+			&mut lu_cancelled,
+			A,
+			col_perm,
+			MemStack::new(&mut MemBuffer::new(scratch)),
+			&|| {
+				fired.set(fired.get() + 1);
+				fired.get() >= 3
+			},
+		);
+		assert!(matches!(res, Err(LuError::Cancelled)));
+		assert!(
+			fired.get() < n,
+			"cancellation must abort before the last column"
+		);
+	}
+
+	/// the public `SymbolicLu` surface: `factorize_numeric_lu` (plain, no
+	/// closure) and `factorize_numeric_lu_cancel` with a never-firing
+	/// closure produce bitwise-identical solves, and a firing closure maps
+	/// to `Err(LuError::Cancelled)` through the public wrapper
+	#[test]
+	fn test_factorize_numeric_lu_cancel_public() {
+		let n = 200usize;
+		let (col_ptr, row_idx, val) = banded_matrix(n, 3);
+		let A = SparseColMatRef::<'_, usize, f64>::new(
+			SymbolicSparseColMatRef::new_checked(
+				n, n, &col_ptr, None, &row_idx,
+			),
+			&val,
+		);
+		let symbolic = factorize_symbolic_lu(
+			A.symbolic(),
+			LuSymbolicParams {
+				supernodal_flop_ratio_threshold:
+					SupernodalThreshold::FORCE_SIMPLICIAL,
+				..Default::default()
+			},
+		)
+		.unwrap();
+		let req = symbolic
+			.factorize_numeric_lu_scratch::<f64>(Par::Seq, Default::default());
+
+		let mut numeric_1 = NumericLu::<usize, f64>::new();
+		let mut mem_1 = MemBuffer::new(req);
+		let lu_1 = symbolic
+			.factorize_numeric_lu(
+				&mut numeric_1,
+				A,
+				Par::Seq,
+				MemStack::new(&mut mem_1),
+				Default::default(),
+			)
+			.unwrap();
+
+		let calls = Cell::new(0usize);
+		let mut numeric_2 = NumericLu::<usize, f64>::new();
+		let mut mem_2 = MemBuffer::new(req);
+		let lu_2 = symbolic
+			.factorize_numeric_lu_cancel(
+				&mut numeric_2,
+				A,
+				Par::Seq,
+				MemStack::new(&mut mem_2),
+				Default::default(),
+				&|| {
+					calls.set(calls.get() + 1);
+					false
+				},
+			)
+			.unwrap();
+		assert_eq!(calls.get(), n);
+
+		let rhs = Mat::<f64>::from_fn(n, 3, |i, j| {
+			((i * 7 + j * 13) % 11) as f64 - 5.0
+		});
+		let sreq = symbolic.solve_in_place_scratch::<f64>(3, Par::Seq);
+		let mut x_1 = rhs.clone();
+		let mut x_2 = rhs.clone();
+		lu_1.solve_in_place_with_conj(
+			Conj::No,
+			x_1.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(sreq)),
+		);
+		lu_2.solve_in_place_with_conj(
+			Conj::No,
+			x_2.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(sreq)),
+		);
+		let bits = |m: &Mat<f64>| -> alloc::vec::Vec<u64> {
+			(0..m.ncols())
+				.flat_map(|j| {
+					m.col_as_slice(j).iter().map(|v| v.to_bits())
+				})
+				.collect()
+		};
+		assert_eq!(bits(&x_1), bits(&x_2));
+
+		let fired = Cell::new(0usize);
+		let mut numeric_3 = NumericLu::<usize, f64>::new();
+		let mut mem_3 = MemBuffer::new(req);
+		let res = symbolic.factorize_numeric_lu_cancel(
+			&mut numeric_3,
+			A,
+			Par::Seq,
+			MemStack::new(&mut mem_3),
+			Default::default(),
+			&|| {
+				fired.set(fired.get() + 1);
+				fired.get() >= 5
+			},
+		);
+		assert!(matches!(res, Err(LuError::Cancelled)));
+		assert!(fired.get() <= n);
+	}
 
 	#[test]
 	fn test_numeric_lu_multifrontal() {
@@ -2570,10 +2853,12 @@ mod tests {
 			A,
 			col_perm,
 			MemStack::new(&mut MemBuffer::new(
-				simplicial::factorize_simplicial_numeric_lu_scratch::<usize, T>(
-					m, n,
-				),
+				simplicial::factorize_simplicial_numeric_lu_scratch::<
+					usize,
+					T,
+				>(m, n),
 			)),
+			&|| false,
 		)
 		.unwrap();
 		let k = 1;

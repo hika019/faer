@@ -79,6 +79,10 @@ pub enum LuError {
 	},
 	/// non algorithmic error
 	Generic(FaerError),
+	/// cooperative cancellation requested by the caller between columns of
+	/// the simplicial numeric factorization (see
+	/// [`SymbolicLu::factorize_numeric_lu_cancel`])
+	Cancelled,
 }
 impl core::fmt::Display for LuError {
 	#[inline]
